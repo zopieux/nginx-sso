@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"sort"
 	"strings"
 	"syscall"
 	"text/template"
+	"time"
 
 	"github.com/Masterminds/sprig/v3"
 	"github.com/flosch/pongo2"
@@ -42,6 +44,15 @@ type mainConfig struct {
 	Plugins struct {
 		Directory string `yaml:"directory"`
 	} `yaml:"plugins"`
+	RateLimit rateLimitConfig `yaml:"rate_limit"`
+}
+
+type loginMethodView struct {
+	ID               string
+	Label            string
+	Fields           []plugins.LoginField
+	Active           bool
+	NeedsLoginButton bool
 }
 
 var (
@@ -53,11 +64,35 @@ var (
 		VersionAndExit bool   `flag:"version" default:"false" description:"Prints current version and exits"`
 	}{}
 
-	mainCfg     = mainConfig{}
+	mainCfg     = defaultMainConfig()
 	cookieStore *sessions.CookieStore
+	rateLimiter = newAuthRateLimiter(rateLimitConfig{})
 
 	version = "dev"
 )
+
+func defaultMainConfig() *mainConfig {
+	c := &mainConfig{}
+	c.Cookie = plugins.DefaultCookieConfig()
+	c.Listen.Addr = "127.0.0.1"
+	c.Listen.Port = 8082
+	c.Login.DefaultRedirect = ""
+	c.AuditLog.TrustedIPHeaders = []string{"X-Forwarded-For", "RemoteAddr", "X-Real-IP"}
+	c.AuditLog.Headers = []string{"x-origin-uri"}
+	return c
+}
+
+func newCookieStore(c plugins.CookieConfig) *sessions.CookieStore {
+	store := sessions.NewCookieStore([]byte(c.AuthKey))
+	maxAge := c.Expire
+	if c.MaxLifetime > maxAge {
+		maxAge = c.MaxLifetime
+	}
+	if maxAge > 0 {
+		store.MaxAge(maxAge)
+	}
+	return store
+}
 
 func init() {
 	rconfig.AutoEnv(true)
@@ -75,14 +110,6 @@ func init() {
 		fmt.Printf("nginx-sso %s\n", version)
 		os.Exit(0)
 	}
-
-	// Set sane defaults for main configuration
-	mainCfg.Cookie = plugins.DefaultCookieConfig()
-	mainCfg.Listen.Addr = "127.0.0.1"
-	mainCfg.Listen.Port = 8082
-	mainCfg.Login.DefaultRedirect = "debug"
-	mainCfg.AuditLog.TrustedIPHeaders = []string{"X-Forwarded-For", "RemoteAddr", "X-Real-IP"}
-	mainCfg.AuditLog.Headers = []string{"x-origin-uri"}
 }
 
 func loadConfiguration() ([]byte, error) {
@@ -101,14 +128,20 @@ func loadConfiguration() ([]byte, error) {
 		return nil, errors.Wrap(err, "executing config as template")
 	}
 
-	if err = yaml.Unmarshal(buf.Bytes(), &mainCfg); err != nil {
+	nextCfg := defaultMainConfig()
+	if err = yaml.Unmarshal(buf.Bytes(), nextCfg); err != nil {
 		return nil, errors.Wrap(err, "loading configuration file")
 	}
 
 	if cfg.AuthKey != "" {
-		mainCfg.Cookie.AuthKey = cfg.AuthKey
+		nextCfg.Cookie.AuthKey = cfg.AuthKey
 	}
 
+	if err = nextCfg.ACL.Validate(); err != nil {
+		return nil, errors.Wrap(err, "validating ACL configuration")
+	}
+
+	mainCfg = nextCfg
 	return buf.Bytes(), nil
 }
 
@@ -124,10 +157,53 @@ func initializeModules(yamlSource []byte) error {
 	}
 
 	if err := initializeMFAProviders(yamlSource); err != nil {
-		log.WithError(err).Fatal("Unable to configure MFA providers")
+		return fmt.Errorf("Unable to configure MFA providers: %s", err)
 	}
 
 	return nil
+}
+
+func buildLoginMethods(active map[string][]plugins.LoginField) []loginMethodView {
+	ids := make([]string, 0, len(active))
+	for id := range active {
+		if len(mainCfg.Login.Names) > 0 && mainCfg.Login.Names[id] == "" {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	methods := make([]loginMethodView, 0, len(ids))
+	hasActive := false
+	for _, id := range ids {
+		fields := active[id]
+		needsBtn := true
+		for _, f := range fields {
+			if f.Type == "button" {
+				needsBtn = false
+				break
+			}
+		}
+		label := mainCfg.Login.Names[id]
+		if label == "" {
+			label = id
+		}
+		isActive := id == mainCfg.Login.DefaultMethod
+		if isActive {
+			hasActive = true
+		}
+		methods = append(methods, loginMethodView{
+			ID:               id,
+			Label:            label,
+			Fields:           fields,
+			Active:           isActive,
+			NeedsLoginButton: needsBtn,
+		})
+	}
+	if !hasActive && len(methods) > 0 {
+		methods[0].Active = true
+	}
+	return methods
 }
 
 func main() {
@@ -136,7 +212,8 @@ func main() {
 		log.WithError(err).Fatal("Unable to load configuration")
 	}
 
-	cookieStore = sessions.NewCookieStore([]byte(mainCfg.Cookie.AuthKey))
+	rateLimiter.configure(mainCfg.RateLimit)
+	cookieStore = newCookieStore(mainCfg.Cookie)
 	registerModules()
 
 	if err = initializeModules(yamlSource); err != nil {
@@ -150,10 +227,20 @@ func main() {
 	http.HandleFunc("/login", handleLoginRequest)
 	http.HandleFunc("/logout", handleLogoutRequest)
 
-	go http.ListenAndServe(
-		fmt.Sprintf("%s:%d", mainCfg.Listen.Addr, mainCfg.Listen.Port),
-		context.ClearHandler(http.DefaultServeMux),
-	)
+	srv := &http.Server{
+		Addr:              fmt.Sprintf("%s:%d", mainCfg.Listen.Addr, mainCfg.Listen.Port),
+		Handler:           context.ClearHandler(http.DefaultServeMux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.WithError(err).Fatal("HTTP server failed")
+		}
+	}()
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGHUP)
@@ -165,6 +252,12 @@ func main() {
 				log.WithError(err).Error("Unable to reload configuration")
 				continue
 			}
+
+			rateLimiter.configure(mainCfg.RateLimit)
+			cookieStore = newCookieStore(mainCfg.Cookie)
+			resetAuthenticators()
+			resetMFAProviders()
+			registerModules()
 
 			if err = initializeModules(yamlSource); err != nil {
 				log.WithError(err).Error("Unable to initialize modules")
@@ -182,10 +275,21 @@ func handleRootRequest(res http.ResponseWriter, r *http.Request) {
 }
 
 func handleAuthRequest(res http.ResponseWriter, r *http.Request) {
+	ip := mainCfg.AuditLog.findIP(r)
+	_, _, hasBasic := r.BasicAuth()
+	if hasBasic && !rateLimiter.Allow(ip) {
+		mainCfg.AuditLog.Log(auditEventLoginFailure, r, map[string]string{"reason": "rate limited"}) // #nosec G104 - This is only logging
+		http.Error(res, "Too many failed authentication attempts", http.StatusTooManyRequests)
+		return
+	}
+
 	user, groups, err := detectUser(res, r)
 
 	switch err {
 	case plugins.ErrNoValidUserFound:
+		if hasBasic {
+			rateLimiter.RecordFailure(ip)
+		}
 		// No valid user found, check whether special anonymous "user" has access
 		// Username is set to 0x0 character to prevent accidental whitelist-match
 		if mainCfg.ACL.HasAccess(string(byte(0x0)), nil, r) {
@@ -198,6 +302,9 @@ func handleAuthRequest(res http.ResponseWriter, r *http.Request) {
 		http.Error(res, "No valid user found", http.StatusUnauthorized)
 
 	case nil:
+		if hasBasic {
+			rateLimiter.Reset(ip)
+		}
 		if !mainCfg.ACL.HasAccess(user, groups, r) {
 			mainCfg.AuditLog.Log(auditEventAccessDenied, r, map[string]string{"username": user}) // #nosec G104 - This is only logging
 			http.Error(res, "Access denied for this resource", http.StatusForbidden)
@@ -219,26 +326,55 @@ func handleLoginRequest(res http.ResponseWriter, r *http.Request) {
 	redirURL, err := getRedirectURL(r, mainCfg.Login.DefaultRedirect)
 	if err != nil {
 		http.Error(res, "Invalid redirect URL specified", http.StatusBadRequest)
+		return
 	}
 
-	if _, _, err := detectUser(res, r); err == nil {
+	if user, groups, err := detectUser(res, r); err == nil {
 		// There is already a valid user
-		http.Redirect(res, r, redirURL, http.StatusFound)
+		if redirURL != "" {
+			http.Redirect(res, r, redirURL, http.StatusFound)
+			return
+		}
+		sortedGroups := append([]string(nil), groups...)
+		sort.Strings(sortedGroups)
+		tpl := pongo2.Must(pongo2.FromFile(path.Join(cfg.TemplateDir, "index.html")))
+		if err := tpl.ExecuteWriter(pongo2.Context{
+			"logged_in_user":   user,
+			"logged_in_groups": strings.Join(sortedGroups, ", "),
+			"login":            mainCfg.Login,
+		}, res); err != nil {
+			log.WithError(err).Error("Unable to render template")
+			http.Error(res, "Something went wrong", http.StatusInternalServerError)
+		}
 		return
+	}
+
+	loginRedirect := "/login"
+	if redirURL != "" {
+		loginRedirect = "/login?go=" + url.QueryEscape(redirURL)
 	}
 
 	auditFields := map[string]string{
 		"go": redirURL,
 	}
 
-	if r.Method == "POST" || r.URL.Query().Get("code") != "" {
+	if r.Method == http.MethodPost || r.URL.Query().Get("code") != "" {
+		ip := mainCfg.AuditLog.findIP(r)
+		if !rateLimiter.Allow(ip) {
+			auditFields["reason"] = "rate limited"
+			mainCfg.AuditLog.Log(auditEventLoginFailure, r, auditFields) // #nosec G104 - This is only logging
+			http.Error(res, "Too many failed login attempts", http.StatusTooManyRequests)
+			return
+		}
+
 		// Simple authentication
 		user, mfaCfgs, err := loginUser(res, r)
 		switch err {
 		case plugins.ErrNoValidUserFound:
+			rateLimiter.RecordFailure(ip)
 			auditFields["reason"] = "invalid credentials"
 			mainCfg.AuditLog.Log(auditEventLoginFailure, r, auditFields) // #nosec G104 - This is only logging
-			http.Redirect(res, r, "/login?go="+url.QueryEscape(redirURL), http.StatusFound)
+			http.Redirect(res, r, loginRedirect, http.StatusFound)
 			return
 		case nil:
 			// Don't handle for now, MFA validation comes first
@@ -247,7 +383,7 @@ func handleLoginRequest(res http.ResponseWriter, r *http.Request) {
 			auditFields["error"] = err.Error()
 			mainCfg.AuditLog.Log(auditEventLoginFailure, r, auditFields) // #nosec G104 - This is only logging
 			log.WithError(err).Error("Login failed with unexpected error")
-			http.Redirect(res, r, "/login?go="+url.QueryEscape(redirURL), http.StatusFound)
+			http.Redirect(res, r, loginRedirect, http.StatusFound)
 			return
 		}
 
@@ -255,15 +391,21 @@ func handleLoginRequest(res http.ResponseWriter, r *http.Request) {
 		err = validateMFA(res, r, user, mfaCfgs)
 		switch err {
 		case plugins.ErrNoValidUserFound:
+			rateLimiter.RecordFailure(ip)
 			auditFields["reason"] = "invalid credentials"
 			mainCfg.AuditLog.Log(auditEventLoginFailure, r, auditFields) // #nosec G104 - This is only logging
 			res.Header().Del("Set-Cookie")                               // Remove login cookie
-			http.Redirect(res, r, "/login?go="+url.QueryEscape(redirURL), http.StatusFound)
+			http.Redirect(res, r, loginRedirect, http.StatusFound)
 			return
 
 		case nil:
+			rateLimiter.Reset(ip)
 			mainCfg.AuditLog.Log(auditEventLoginSuccess, r, auditFields) // #nosec G104 - This is only logging
-			http.Redirect(res, r, redirURL, http.StatusFound)
+			target := redirURL
+			if target == "" {
+				target = "/login"
+			}
+			http.Redirect(res, r, target, http.StatusFound)
 			return
 
 		default:
@@ -272,7 +414,7 @@ func handleLoginRequest(res http.ResponseWriter, r *http.Request) {
 			mainCfg.AuditLog.Log(auditEventLoginFailure, r, auditFields) // #nosec G104 - This is only logging
 			log.WithError(err).Error("Login failed with unexpected error")
 			res.Header().Del("Set-Cookie") // Remove login cookie
-			http.Redirect(res, r, "/login?go="+url.QueryEscape(redirURL), http.StatusFound)
+			http.Redirect(res, r, loginRedirect, http.StatusFound)
 			return
 		}
 	}
@@ -285,12 +427,15 @@ func handleLoginRequest(res http.ResponseWriter, r *http.Request) {
 	if err := sess.Save(r, res); err != nil {
 		log.WithError(err).Error("Unable to save session")
 		http.Error(res, "Something went wrong", http.StatusInternalServerError)
+		return
 	}
 
+	activeMethods := getFrontendAuthenticators()
 	// Render login page
 	tpl := pongo2.Must(pongo2.FromFile(path.Join(cfg.TemplateDir, "index.html")))
 	if err := tpl.ExecuteWriter(pongo2.Context{
-		"active_methods": getFrontendAuthenticators(),
+		"active_methods": activeMethods,
+		"methods":        buildLoginMethods(activeMethods),
 		"go":             redirURL,
 		"login":          mainCfg.Login,
 	}, res); err != nil {
@@ -303,6 +448,7 @@ func handleLogoutRequest(res http.ResponseWriter, r *http.Request) {
 	redirURL, err := getRedirectURL(r, mainCfg.Login.DefaultRedirect)
 	if err != nil {
 		http.Error(res, "Invalid redirect URL specified", http.StatusBadRequest)
+		return
 	}
 
 	mainCfg.AuditLog.Log(auditEventLogout, r, nil) // #nosec G104 - This is only logging
@@ -312,6 +458,9 @@ func handleLogoutRequest(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if redirURL == "" {
+		redirURL = "/login"
+	}
 	http.Redirect(res, r, redirURL, http.StatusFound)
 }
 
@@ -328,6 +477,7 @@ func handleLoginDebug(w http.ResponseWriter, r *http.Request) {
 	default:
 		log.WithError(err).Error("Failed to get user for login debug")
 		http.Error(w, "Something went wrong", http.StatusInternalServerError)
+		return
 	}
 
 	w.WriteHeader(http.StatusOK)

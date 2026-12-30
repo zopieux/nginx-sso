@@ -31,16 +31,25 @@ func registerMFAProvider(m plugins.MFAProvider) {
 	mfaRegistry = append(mfaRegistry, m)
 }
 
+func resetMFAProviders() {
+	mfaRegistryMutex.Lock()
+	defer mfaRegistryMutex.Unlock()
+
+	mfaRegistry = []plugins.MFAProvider{}
+	activeMFAProviders = []plugins.MFAProvider{}
+}
+
 func initializeMFAProviders(yamlSource []byte) error {
 	mfaRegistryMutex.Lock()
 	defer mfaRegistryMutex.Unlock()
 
+	tmp := []plugins.MFAProvider{}
 	for _, m := range mfaRegistry {
 		err := m.Configure(yamlSource)
 
 		switch err {
 		case nil:
-			activeMFAProviders = append(activeMFAProviders, m)
+			tmp = append(tmp, m)
 			log.WithFields(log.Fields{"mfa_provider": m.ProviderID()}).Debug("Activated MFA provider")
 		case plugins.ErrProviderUnconfigured:
 			log.WithFields(log.Fields{"mfa_provider": m.ProviderID()}).Debug("MFA provider unconfigured")
@@ -50,6 +59,7 @@ func initializeMFAProviders(yamlSource []byte) error {
 		}
 	}
 
+	activeMFAProviders = tmp
 	return nil
 }
 

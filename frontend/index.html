@@ -2,170 +2,210 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <!-- The above 3 meta tags *must* come first in the head; any other head content must come *after* these tags -->
     <title>{{ login.Title }}</title>
-
-    <!-- Bootstrap -->
-      <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootswatch@4.3.1/dist/sandstone/bootstrap.min.css"
-            integrity="sha256-qgpZ1V8XkWmm9APL5rLtRW+Tyhp+0TPKJm4JMprrSOw=" crossorigin="anonymous">
-
     <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f2f3f5;
+        --card: #ffffff;
+        --border: #d8dce2;
+        --text: #1c1f24;
+        --muted: #5c6470;
+        --input-bg: #ffffff;
+        --accent: #2f7d4d;
+        --accent-hover: #25643d;
+        --accent-text: #ffffff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #14161a;
+          --card: #1d2026;
+          --border: #303640;
+          --text: #edf0f5;
+          --muted: #9aa3b2;
+          --input-bg: #14161a;
+          --accent: #3a965c;
+          --accent-hover: #46ad6c;
+        }
+      }
+      *, *::before, *::after { box-sizing: border-box; }
       html, body {
-        background-color: #f2f2f2;
-        height: 100%;
+        margin: 0;
+        min-height: 100%;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+      }
+      main {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 1.5rem;
+      }
+      h1 {
+        margin: 0 0 1.25rem;
+        font-size: 1.5rem;
+        font-weight: 600;
+        text-align: center;
+      }
+      .card {
+        width: 100%;
+        max-width: 24rem;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 0.5rem;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+        overflow: hidden;
+      }
+      .method-picker {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        padding: 0.75rem 1.25rem;
+        border-bottom: 1px solid var(--border);
+        font-size: 0.9rem;
+        color: var(--muted);
+      }
+      .method-picker select {
+        flex: 1;
+      }
+      .status {
+        margin: 0 0 0.4rem;
+        text-align: center;
+      }
+      .status-groups {
+        margin: 0 0 1.25rem;
+        color: var(--muted);
+        font-size: 0.9rem;
+        text-align: center;
+      }
+      form {
+        padding: 1.25rem;
+      }
+      fieldset {
         margin: 0;
         padding: 0;
+        border: 0;
+      }
+      .field {
+        margin-bottom: 1rem;
+      }
+      label {
+        display: block;
+        margin-bottom: 0.35rem;
+        font-size: 0.9rem;
+        font-weight: 500;
+      }
+      input[type="text"],
+      input[type="password"],
+      select {
+        width: 100%;
+        padding: 0.55rem 0.7rem;
+        font: inherit;
+        color: var(--text);
+        background: var(--input-bg);
+        border: 1px solid var(--border);
+        border-radius: 0.35rem;
+      }
+      input:focus, select:focus {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+        border-color: var(--accent);
+      }
+      .submit-row {
+        margin-top: 1.25rem;
+        text-align: center;
+      }
+      button,
+      input[type="button"] {
+        width: 100%;
+        padding: 0.65rem 1rem;
+        font: inherit;
+        font-weight: 600;
+        color: var(--accent-text);
+        background: var(--accent);
+        border: 0;
+        border-radius: 0.35rem;
+        cursor: pointer;
+      }
+      button:hover,
+      input[type="button"]:hover {
+        background: var(--accent-hover);
       }
     </style>
   </head>
   <body>
-    {% verbatim %}
-    <div class="container h-100">
-
-      <div class="row h-100 justify-content-center align-items-center">
-
-        <div>
-          <div class="col-12 text-center mb-3">
-            <h1>{{ login.title }}</h1>
+    <main>
+      <h1>{{ login.Title }}</h1>
+      <div class="card">
+        {% if logged_in_user %}
+        <form action="/logout" method="get">
+          <p class="status">Logged in as <strong>{{ logged_in_user }}</strong></p>
+          {% if logged_in_groups %}
+          <p class="status-groups">Groups: {{ logged_in_groups }}</p>
+          {% endif %}
+          <div class="submit-row">
+            <button type="submit">Logout</button>
           </div>
-          <div class="card" style="width: 30rem;">
-            <div class="card-header" v-if="loginMethods.length > 1">
-
-              <div class="input-group">
-                <div class="input-group-prepend">
-                  <div class="input-group-text">Login with</div>
-                </div>
-                <select class="form-control" v-model="active_method">
-                  <option
-                    :key="method.name"
-                    :value="method.name"
-                    v-for="method in loginMethods"
-                  >
-                    {{ method.label }}
-                  </option>
-                </select>
-              </div>
-
-            </div> <!-- ./card-header -->
-            <div class="card-body">
-
-              <div class="card-text">
-                <form action="/login" method="post">
-
-                  <input type="hidden" name="go" :value="go">
-                  <div
-                    class="form-group"
-                    :key="field.name"
-                    v-for="field in activeFields"
-                  >
-                    <label :for="`${active_method}-${field.name}`" v-if="field.label">
-                      {{ field.label }}
-                    </label>
-                    <input
-                      :class="fieldClasses(field)"
-                      :onclick="field.action"
-                      :id="`${active_method}-${field.name}`"
-                      :name="`${active_method}-${field.name}`"
-                      :placeholder="field.placeholder"
-                      :type="field.type"
-                      :value="field.type == 'button' ? field.placeholder : ''"
-                    />
-                  </div>
-
-                  <div class="form-group text-center" v-if="needsLoginButton">
-                    <button type="submit" class="btn btn-success btn-lg">Login</button>
-                  </div>
-
-                </form>
-              </div>
-
-            </div>
-          </div>
+        </form>
+        {% else %}
+        {% if methods|length > 1 %}
+        <div class="method-picker">
+          <label for="method-select" style="margin: 0;">Login with</label>
+          <select id="method-select">
+            {% for method in methods %}
+            <option value="{{ method.ID }}"{% if method.Active %} selected{% endif %}>{{ method.Label }}</option>
+            {% endfor %}
+          </select>
         </div>
+        {% endif %}
 
+        <form action="/login" method="post">
+          <input type="hidden" name="go" value="{{ go }}">
+          {% for method in methods %}
+          <fieldset data-method="{{ method.ID }}"{% if not method.Active %} hidden disabled{% endif %}>
+            {% for field in method.Fields %}
+            <div class="field">
+              {% if field.Label %}
+              <label for="{{ method.ID }}-{{ field.Name }}">{{ field.Label }}</label>
+              {% endif %}
+              <input
+                id="{{ method.ID }}-{{ field.Name }}"
+                name="{{ method.ID }}-{{ field.Name }}"
+                type="{{ field.Type }}"
+                placeholder="{{ field.Placeholder }}"
+                {% if field.Type == "button" %}value="{{ field.Placeholder }}"{% endif %}
+                {% if field.Action %}onclick="{{ field.Action }}"{% endif %}
+                {% if field.Name == "username" %}autocomplete="username" autofocus{% elif field.Name == "password" %}autocomplete="current-password"{% endif %}
+              >
+            </div>
+            {% endfor %}
+            {% if method.NeedsLoginButton %}
+            <div class="submit-row">
+              <button type="submit">Login</button>
+            </div>
+            {% endif %}
+          </fieldset>
+          {% endfor %}
+        </form>
+        {% endif %}
       </div>
-
-    </div> <!-- /.container -->
-
-    <!-- jQuery (necessary for Bootstrap's JavaScript plugins) -->
-    <script src="https://cdn.jsdelivr.net/npm/jquery@3.4.0/dist/jquery.min.js"
-            integrity="sha256-BJeo0qm959uMBGb65z40ejJYGSgR7REI4+CW1fNKwOg=" crossorigin="anonymous"></script>
-    <!-- Include all compiled plugins (below), or include individual files as needed -->
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@4.3.1/dist/js/bootstrap.min.js"
-            integrity="sha256-CjSoeELFOcH0/uxWu6mC/Vlrc1AARqbm/jiiImDGV3s=" crossorigin="anonymous"></script>
-
-    <script src="https://cdn.jsdelivr.net/npm/vue@2.6.10/dist/vue.min.js"
-            integrity="sha256-chlNFSVx3TdcQ2Xlw7SvnbLAavAQLO0Y/LBiWX04viY=" crossorigin="anonymous"></script>
-
-    {% endverbatim %}
+    </main>
+    {% if not logged_in_user and methods|length > 1 %}
     <script>
-      function sortOrder(i, j) {
-        switch (true) {
-          case i < j:
-            return -1
-          case j < i:
-            return 1
-          default:
-            return 0
+      const select = document.getElementById("method-select");
+      const sets = document.querySelectorAll("fieldset[data-method]");
+      select.addEventListener("change", () => {
+        for (const fs of sets) {
+          const active = fs.dataset.method === select.value;
+          fs.hidden = !active;
+          fs.disabled = !active;
         }
-      }
-
-      var app = new Vue({
-        computed: {
-          activeFields() {
-            return this.available_methods[this.active_method]
-          },
-
-          loginMethods() {
-            var res = []
-
-            for (name in this.available_methods) {
-              if (this.login.names[name]) {
-                res.push({ name, label: this.login.names[name] })
-              }
-            }
-
-            res.sort(function(i, j) { return sortOrder(i.name, j.name) })
-
-            return res
-          },
-
-          needsLoginButton() {
-            for (idx in this.activeFields) {
-              var field = this.activeFields[idx]
-              if (field.type == 'button') {
-                return false
-              }
-            }
-            return true
-          },
-        },
-
-        data: {
-          active_method: '{{ login.DefaultMethod }}',
-          available_methods: {{ active_methods | to_json | safe }},
-          go: '{{ go }}',
-          login: {{ login | to_json | safe }},
-        },
-
-        el: ".container",
-
-        methods: {
-          fieldClasses(field) {
-            var classes = ['form-control']
-
-            if (field.type == 'button') {
-              classes.push('btn')
-              classes.push('btn-success')
-            }
-
-            return classes.join(' ')
-          }
-        },
-      })
+      });
     </script>
+    {% endif %}
   </body>
 </html>
-

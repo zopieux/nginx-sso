@@ -24,6 +24,14 @@ func registerAuthenticator(a plugins.Authenticator) {
 	authenticatorRegistry = append(authenticatorRegistry, a)
 }
 
+func resetAuthenticators() {
+	authenticatorRegistryMutex.Lock()
+	defer authenticatorRegistryMutex.Unlock()
+
+	authenticatorRegistry = []plugins.Authenticator{}
+	activeAuthenticators = []plugins.Authenticator{}
+}
+
 func initializeAuthenticators(yamlSource []byte) error {
 	authenticatorRegistryMutex.Lock()
 	defer authenticatorRegistryMutex.Unlock()

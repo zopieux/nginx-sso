@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	yaml "gopkg.in/yaml.v3"
@@ -21,11 +22,14 @@ type AuthSimple struct {
 
 	cookie      plugins.CookieConfig
 	cookieStore *sessions.CookieStore
+	dummyHash   []byte
+	now         func() time.Time
 }
 
 func New(cs *sessions.CookieStore) *AuthSimple {
 	return &AuthSimple{
 		cookieStore: cs,
+		now:         time.Now,
 	}
 }
 
@@ -61,8 +65,41 @@ func (a *AuthSimple) Configure(yamlSource []byte) error {
 	a.MFA = envelope.Providers.Simple.MFA
 
 	a.cookie = envelope.Cookie
+	if a.now == nil {
+		a.now = time.Now
+	}
+
+	maxCost := bcrypt.DefaultCost
+	for _, hash := range a.Users {
+		if cost, err := bcrypt.Cost([]byte(hash)); err == nil && cost > maxCost {
+			maxCost = cost
+		}
+	}
+	dummy, err := bcrypt.GenerateFromPassword([]byte("dummy-password-for-timing"), maxCost)
+	if err != nil {
+		return err
+	}
+	a.dummyHash = dummy
 
 	return nil
+}
+
+func (a AuthSimple) currentTime() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+func (a AuthSimple) verifyPassword(username, password string) bool {
+	hash, ok := a.Users[username]
+	if !ok {
+		if len(a.dummyHash) > 0 {
+			_ = bcrypt.CompareHashAndPassword(a.dummyHash, []byte(password))
+		}
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
 // DetectUser is used to detect a user without a login form from
@@ -74,14 +111,7 @@ func (a AuthSimple) DetectUser(res http.ResponseWriter, r *http.Request) (string
 
 	if a.EnableBasicAuth {
 		if basicUser, basicPass, ok := r.BasicAuth(); ok {
-			for u, p := range a.Users {
-				if u != basicUser {
-					continue
-				}
-				if bcrypt.CompareHashAndPassword([]byte(p), []byte(basicPass)) != nil {
-					continue
-				}
-
+			if a.verifyPassword(basicUser, basicPass) {
 				user = basicUser
 			}
 		}
@@ -99,8 +129,30 @@ func (a AuthSimple) DetectUser(res http.ResponseWriter, r *http.Request) (string
 			return "", nil, plugins.ErrNoValidUserFound
 		}
 
-		// We had a cookie, lets renew it
-		sess.Options = a.cookie.GetSessionOpts()
+		nowUnix := a.currentTime().Unix()
+		maxLifetime := a.cookie.MaxLifetime
+		if maxLifetime <= 0 {
+			maxLifetime = a.cookie.Expire
+		}
+
+		issuedAt, ok := sess.Values["issued_at"].(int64)
+		if !ok {
+			issuedAt = nowUnix
+			sess.Values["issued_at"] = issuedAt
+		}
+
+		opts := a.cookie.GetSessionOpts()
+		if maxLifetime > 0 {
+			remaining := int(int64(maxLifetime) - (nowUnix - issuedAt))
+			if remaining <= 0 {
+				return "", nil, plugins.ErrNoValidUserFound
+			}
+			if opts.MaxAge <= 0 || opts.MaxAge > remaining {
+				opts.MaxAge = remaining
+			}
+		}
+
+		sess.Options = opts
 		if err := sess.Save(r, res); err != nil {
 			return "", nil, err
 		}
@@ -123,24 +175,22 @@ func (a AuthSimple) DetectUser(res http.ResponseWriter, r *http.Request) (string
 // If the user did not login correctly the plugins.ErrNoValidUserFound
 // needs to be returned
 func (a AuthSimple) Login(res http.ResponseWriter, r *http.Request) (string, []plugins.MFAConfig, error) {
-	username := r.FormValue(strings.Join([]string{a.AuthenticatorID(), "username"}, "-"))
-	password := r.FormValue(strings.Join([]string{a.AuthenticatorID(), "password"}, "-"))
-
-	for u, p := range a.Users {
-		if u != username {
-			continue
-		}
-		if bcrypt.CompareHashAndPassword([]byte(p), []byte(password)) != nil {
-			continue
-		}
-
-		sess, _ := a.cookieStore.Get(r, strings.Join([]string{a.cookie.Prefix, a.AuthenticatorID()}, "-")) // #nosec G104 - On error empty session is returned
-		sess.Options = a.cookie.GetSessionOpts()
-		sess.Values["user"] = u
-		return u, a.MFA[u], sess.Save(r, res)
+	if r.Method != http.MethodPost {
+		return "", nil, plugins.ErrNoValidUserFound
 	}
 
-	return "", nil, plugins.ErrNoValidUserFound
+	username := r.PostFormValue(strings.Join([]string{a.AuthenticatorID(), "username"}, "-"))
+	password := r.PostFormValue(strings.Join([]string{a.AuthenticatorID(), "password"}, "-"))
+
+	if !a.verifyPassword(username, password) {
+		return "", nil, plugins.ErrNoValidUserFound
+	}
+
+	sess, _ := a.cookieStore.Get(r, strings.Join([]string{a.cookie.Prefix, a.AuthenticatorID()}, "-")) // #nosec G104 - On error empty session is returned
+	sess.Options = a.cookie.GetSessionOpts()
+	sess.Values["user"] = username
+	sess.Values["issued_at"] = a.currentTime().Unix()
+	return username, a.MFA[username], sess.Save(r, res)
 }
 
 // LoginFields needs to return the fields required for this login

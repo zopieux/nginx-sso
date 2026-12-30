@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -77,11 +78,14 @@ func (a *auditLogger) Log(event auditEvent, r *http.Request, extraFields map[str
 }
 
 func (a *auditLogger) findIP(r *http.Request) string {
-	remoteAddr := strings.SplitN(r.RemoteAddr, ":", 2)[0]
+	remoteAddr, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteAddr = r.RemoteAddr
+	}
 
 	for _, hdr := range a.TrustedIPHeaders {
 		if value := r.Header.Get(hdr); value != "" {
-			return strings.SplitN(value, ",", 2)[0]
+			return strings.TrimSpace(strings.SplitN(value, ",", 2)[0])
 		}
 	}
 
